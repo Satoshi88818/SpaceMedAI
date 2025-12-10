@@ -1,0 +1,417 @@
+# SpaceMedAI v3.0 — Fully Autonomous Deep Space Medical System
+# Features: LSTM + Anomaly Detection + PK + Local LLM + Voice I/O + EVA + NOAA SPE + Dash + Sound Alerts
+# Run with: pip install dash plotly numpy tensorflow scikit-learn transformers torch speechrecognition pyttsx3 pyaudio requests nltk
+# Note: For voice input, you may need: pip install pyaudio (or use conda)
+
+import os
+import random
+import time
+import json
+import threading
+import logging
+import numpy as np
+import requests
+from datetime import datetime, timedelta
+from typing import Dict, List, Tuple, Any
+from dataclasses import dataclass, field
+from collections import defaultdict, deque
+import queue
+
+# === UI & Voice ===
+import dash
+from dash import dcc, html, Input, Output
+import plotly.graph_objs as go
+from dash.exceptions import PreventUpdate
+import pyttsx3
+import speech_recognition as sr
+
+# === ML & NLP ===
+import tensorflow as tf
+from sklearn.ensemble import IsolationForest
+from sklearn.preprocessing import StandardScaler
+from transformers import pipeline, AutoTokenizer
+import nltk
+from nltk.sentiment.vader import SentimentIntensityAnalyzer
+nltk.download('vader_lexicon', quiet=True)
+
+# === Logging ===
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(levelname)s - %(message)s')
+logger = logging.getLogger("SpaceMedAI")
+
+# === Voice Engine ===
+class VoiceIO:
+    def __init__(self):
+        self.engine = pyttsx3.init()
+        self.engine.setProperty('rate', 160)
+        self.engine.setProperty('volume', 0.9)
+        self.recognizer = sr.Recognizer()
+        self.mic = sr.Microphone()
+
+    def speak(self, text: str):
+        print(f"Medical AI: {text}")
+        self.engine.say(text)
+        self.engine.runAndWait()
+
+    def listen(self, timeout=5) -> str:
+        with self.mic as source:
+            self.recognizer.adjust_for_ambient_noise(source)
+            print("Listening...")
+            try:
+                audio = self.recognizer.listen(source, timeout=timeout, phrase_time_limit=10)
+                text = self.recognizer.recognize_google(audio)
+                print(f"You: {text}")
+                return text.lower()
+            except sr.WaitTimeoutError:
+                return ""
+            except sr.UnknownValueError:
+                return ""
+            except Exception as e:
+                logger.error(f"Voice error: {e}")
+                return ""
+
+# === Constants & Crew ===
+CREW_NAMES = ["Commander Alice Chen", "Dr. Marcus Okonkwo", "Engineer Sofia Ramirez"]
+
+SPACE_DATA = {
+    "heart_rate": {"normal": (60, 100), "radiation_high": (90, 130), "microgravity": (65, 110), "cardiac": (110, 170), "dehydration": (80, 120), "eva": (100, 160)},
+    "blood_oxygen": {"normal": (95, 100), "radiation_high": (88, 95), "microgravity": (92, 98), "cardiac": (80, 92), "dehydration": (90, 96), "eva": (94, 99)},
+    "radiation": {"normal": (0.05, 0.2), "radiation_high": (0.5, 3.0), "eva": (0.1, 1.5)},
+    "pressure": {"normal": (98, 104), "eva": (29, 34)},  # kPa
+    "co2": {"normal": (0.02, 0.05), "eva": (0.01, 0.04)},
+}
+
+# === Data Classes ===
+@dataclass
+class Vitals:
+    heart_rate: float
+    blood_oxygen: float
+    radiation_level: float
+    pressure: float
+    co2_level: float
+    is_eva: bool = False
+
+    def to_dict(self):
+        return {
+            "heart_rate": round(self.heart_rate, 1),
+            "blood_oxygen": round(self.blood_oxygen, 1),
+            "radiation": round(self.radiation_level, 3),
+            "pressure": round(self.pressure, 1),
+            "co2": round(self.co2_level, 3),
+            "is_eva": self.is_eva
+        }
+
+@dataclass
+class Drug:
+    name: str
+    dose_mg: float
+    half_life_h: float
+    administered_at: datetime
+    current_concentration: float = field(default=0.0)
+
+# === Sensors ===
+class Sensors:
+    def __init__(self, astro_id: str, name: str):
+        self.astro_id = astro_id
+        self.name = name
+        self.history: deque[Vitals] = deque(maxlen=50)
+        self.current = Vitals(72, 98, 0.1, 101.3, 0.03)
+        self.condition = "normal"
+        self.is_eva = False
+
+    def update(self):
+        cond = "eva" if self.is_eva else self.condition
+        hr_r = SPACE_DATA["heart_rate"].get(cond, SPACE_DATA["heart_rate"]["normal"])
+        o2_r = SPACE_DATA["blood_oxygen"].get(cond, SPACE_DATA["blood_oxygen"]["normal"])
+        rad_r = SPACE_DATA["radiation"].get(cond, SPACE_DATA["radiation"]["normal"])
+        press_r = SPACE_DATA["pressure"][cond] if cond == "eva" else SPACE_DATA["pressure"]["normal"]
+        co2_r = SPACE_DATA["co2"].get(cond, SPACE_DATA["co2"]["normal"])
+
+        def smooth(val, target_range, noise=0.1):
+            target = random.uniform(*target_range)
+            return np.clip(val + (target - val) * 0.25 + random.gauss(0, noise), *target_range)
+
+        self.current = Vitals(
+            heart_rate=smooth(self.current.heart_rate, hr_r, 2),
+            blood_oxygen=smooth(self.current.blood_oxygen, o2_r, 0.3),
+            radiation_level=smooth(self.current.radiation_level, rad_r, 0.05),
+            pressure=smooth(self.current.pressure, press_r, 0.5),
+            co2_level=smooth(self.current.co2_level, co2_r, 0.005),
+            is_eva=self.is_eva
+        )
+        self.history.append(self.current)
+
+    def get_series(self) -> np.ndarray:
+        if len(self.history) < 10:
+            return np.tile([[72, 98, 0.1, 101.3, 0.03]], (10 - len(self.history)), axis=0)
+        data = [[v.heart_rate, v.blood_oxygen, v.radiation_level, v.pressure, v.co2_level] for v in list(self.history)[-10:]]
+        return np.array(data)
+
+    def get_trend(self) -> Dict[str, float]:
+        if len(self.history) < 5:
+            return {"hr_trend": 0.0, "o2_trend": 0.0}
+        recent = np.array([[v.heart_rate, v.blood_oxygen] for v in list(self.history)[-5:]])
+        return {"hr_trend": float(np.mean(np.diff(recent[:,0]))), "o2_trend": float(np.mean(np.diff(recent[:,1])))}
+
+# === Diagnostic Model ===
+class DiagnosticModel:
+    def __init__(self):
+        self.labels = ["Normal", "Radiation Exposure", "Cardiac Event", "Dehydration", "Microgravity Stress"]
+        self.model = self.build_lstm()
+        self.iso = IsolationForest(contamination=0.15, random_state=42)
+        self.scaler = StandardScaler()
+        self.load_or_train()
+
+    def build_lstm(self):
+        inputs = tf.keras.Model):
+        inputs = tf.keras.layers.Input(shape=(10, 5))
+        x = tf.keras.layers.Bidirectional(tf.keras.layers.LSTM(64, return_sequences=True))(inputs)
+        x = tf.keras.layers.GlobalAveragePooling1D()(x)
+        x = tf.keras.layers.Dense(64, activation='relu')(x)
+        x = tf.keras.layers.Dropout(0.3)(x)
+        outputs = tf.keras.layers.Dense(len(self.labels), activation='softmax')(x)
+        model = tf.keras.Model(inputs, outputs)
+        model.compile(optimizer='adam', loss='sparse_categorical_crossentropy')
+        return model
+
+    def load_or_train(self):
+        if os.path.exists("spacemed_lstm.h5"):
+            self.model.load_weights("spacemed_lstm.h5")
+        else:
+            X, y = [], []
+            for _ in range(8000):
+                cond = random.choice(["normal", "radiation_high", "cardiac", "dehydration", "eva"])
+                seq = []
+                for _ in range(10):
+                    hr = random.uniform(*SPACE_DATA["heart_rate"].get(cond, (60,100)))
+                    o2 = random.uniform(*SPACE_DATA["blood_oxygen"].get(cond, (95,100)))
+                    rad = random.uniform(*SPACE_DATA["radiation"].get(cond, (0.05,0.2)))
+                    press = random.uniform(*SPACE_DATA["pressure"]["eva" if cond=="eva" else "normal"])
+                    co2 = random.uniform(*SPACE_DATA["co2"].get(cond, (0.02,0.05)))
+                    seq.append([hr, o2, rad, press, co2])
+                X.append(seq)
+                y.append(["normal", "radiation_high", "cardiac", "dehydration", "eva"].index(cond))
+            X = np.array(X)
+            y = np.array(y)
+            self.model.fit(X, y, epochs=20, batch_size=32, verbose=0)
+            self.model.save_weights("spacemed_lstm.h5")
+            # Train anomaly detector
+            flat = X.reshape(X.shape[0], -1)
+            scaled = self.scaler.fit_transform(flat)
+            self.iso.fit(scaled)
+
+    def predict(self, series: np.ndarray) -> Tuple[str, float, bool]:
+        X = np.expand_dims(series, 0)
+        pred = self.model.predict(X, verbose=0)[0]
+        conf = float(np.max(pred))
+        label = self.labels[np.argmax(pred)]
+
+        # Anomaly fallback
+        if conf < 0.75:
+            flat = series.reshape(1, -1)
+            scaled = self.scaler.transform(flat)
+            score = self.iso.decision_function(scaled)[0]
+            if score < -0.4:
+                return "Unknown Anomaly", 0.6, True
+
+        return label, conf, False
+
+# === Pharmacokinetics ===
+class PKEngine:
+    def __init__(self):
+        self.drugs: Dict[str, List[Drug]] = defaultdict(list)
+
+    def administer(self, astro_id: str, name: str, dose_mg: float, half_life_h: float):
+        drug = Drug(name, dose_mg, half_life_h, datetime.now(), dose_mg)
+        self.drugs[astro_id].append(drug)
+        logger.info(f"Administered {dose_mg}mg {name} → {astro_id}")
+
+    def update_and_get(self, astro_id: str) -> Dict[str, float]:
+        now = datetime.now()
+        active = {}
+        new_list = []
+        for d in self.drugs[astro_id]:
+            elapsed_h = (now - d.administered_at).total_seconds() / 3600
+            conc = d.dose_mg * (0.5 ** (elapsed_h / d.half_life_h))
+            if conc > 0.01:
+                d.current_concentration = conc
+                active[d.name] = conc
+                new_list.append(d]
+        self.drugs[astro_id] = new_list
+        return active
+
+# === Local LLM ===
+class LocalLLM:
+    def __init__(self):
+        try:
+            self.pipe = pipeline(
+                "text-generation",
+                model="microsoft/Phi-3-mini-4k-instruct",
+                torch_dtype="auto",
+                device_map="auto",
+                trust_remote_code=True,
+                max_new_tokens=80,
+                temperature=0.3
+            )
+            self.available = True
+        except:
+            self.pipe = None
+            self.available = False
+
+    def parse_intent(self, text: str) -> Dict:
+        if not self.available:
+            return {"intent": "unknown", "confidence": 0.0}
+
+        prompt = f"""You are a medical AI on a Mars mission. Return ONLY valid JSON.
+Input: "{text}"
+Possible intents: status, eva_start, eva_end, pain, cardiac, emergency, mental_health, bioprint
+Respond exactly:
+{{"intent": "status", "confidence": 0.98, "astronaut": "Alice"}}"""
+
+        try:
+            out = self.pipe(prompt)[0]['generated_text']
+            start = out.find("{")
+            end = out.rfind("}") + 1
+            if start != -1 and end > start:
+                return json.loads(out[start:end])
+        except:
+            pass
+        return {"intent": "unknown", "confidence": 0.0}
+
+# === Main AI ===
+class SpaceMedAI:
+    def __init__(self):
+        self.voice = VoiceIO()
+        self.sensors = {f"astro_{i}": Sensors(f"astro_{i}", CREW_NAMES[i]) for i in range(3)}
+        self.diag = DiagnosticModel()
+        self.pk = PKEngine()
+        self.llm = LocalLLM()
+        self.alerts = []
+        self.buffer = defaultdict(deque)
+        self.dash_app = self.setup_dash()
+        threading.Thread(target=self.dash_app.run_server, kwargs={"port": 8050, "debug": False, "use_reloader": False}, daemon=True).start()
+        threading.Thread(target=self.spe_monitor, daemon=True).start()
+        self.voice.speak("SpaceMedAI v3.0 online. All systems nominal. Awaiting crew voice commands.")
+
+    def spe_monitor(self):
+        url = "https://services.swpc.noaa.gov/json/goes/primary/integral-protons-6-hour.json"
+        while True:
+            try:
+                data = requests.get(url, timeout=10).json()
+                latest = max(data, key=lambda x: x['time_tag'])
+                flux = latest['flux'] if 'flux' in latest else 0
+                if flux > 10:
+                    self.trigger_radiation_event()
+            except:
+                pass
+            time.sleep(600)
+
+    def trigger_radiation_event(self):
+        self.voice.speak("Warning: Solar proton event detected! Initiating radiation protocol.")
+        for s in self.sensors.values():
+            s.condition = "radiation_high"
+        self.alerts.append(f"[{datetime.now().strftime('%H:%M')}] SOLAR FLARE — ALL CREW TO SHELTER")
+
+    def monitor(self):
+        for astro_id, sensor in self.sensors.items():
+            sensor.update()
+            series = sensor.get_series()
+            diagnosis, conf, anomaly = self.diag.predict(series)
+            trend = sensor.get_trend()
+            vitals = sensor.current.to_dict()
+            self.buffer[astro_id].append(vitals)
+
+            # Drug effects
+            effects = self.pk.update_and_get(astro_id)
+            if "adrenaline" in effects and effects["adrenaline"] > 0.2:
+                sensor.current.heart_rate = min(180, sensor.current.heart_rate + 25)
+
+            # Critical alerts
+            if diagnosis != "Normal" or anomaly or trend["hr_trend"] > 8:
+                msg = f"{sensor.name}: {diagnosis} detected!"
+                self.alerts.append(f"[{datetime.now().strftime('%H:%M')}] {msg} (conf: {conf:.2f})")
+                self.voice.speak(msg)
+                if "Cardiac" in diagnosis:
+                    self.pk.administer(astro_id, "adrenaline", 1.0, 0.05)
+                    self.voice.speak("Defibrillator charging. Adrenaline administered.")
+
+    def voice_loop(self):
+        while True:
+            text = self.voice.listen()
+            if not text:
+                time.sleep(1)
+                continue
+            if any(w in text for w in ["status", "vitals", "how am i"]):
+                for s in self.sensors.values():
+                    self.voice.speak(f"{s.name}: Heart rate {s.current.heart_rate}, oxygen {s.current.blood_oxygen}")
+            elif "eva" in text and "start" in text:
+                name = next((n for n in CREW_NAMES if n.lower().split()[0] in text), CREW_NAMES[0])
+                astro_id = [k for k, v in self.sensors.items() if v.name == name][0]
+                self.sensors[astro_id].is_eva = True
+                self.voice.speak(f"{name} commencing EVA.")
+            elif "eva" in text and "end" in text:
+                self.sensors[astro_id].is_eva = False
+                self.voice.speak("EVA concluded. Welcome back.")
+            elif any(w in text for w in ["help", "emergency", "chest pain", "can't breathe"]):
+                self.voice.speak("Emergency protocol activated! Robot arm deploying medical kit.")
+            time.sleep(1)
+
+    def setup_dash(self):
+        app = dash.Dash(__name__, title="SpaceMedAI v3.0")
+
+        app.layout = html.Div([
+            html.H1("SpaceMedAI v3.0 — Mars Mission Medical Officer", style={"textAlign": "center", "color": "#00ff88"}),
+            html.H3("Real-time Crew Monitoring", style={"color": "#00ddff"}),
+            dcc.Graph(id="vitals"),
+            dcc.Graph(id="radiation"),
+            html.Div(id="alerts", style={"color": "red", "fontSize": 22, "fontWeight": "bold"}),
+            dcc.Interval(id="interval", interval=2500, n_intervals=0)
+        ], style={"backgroundColor": "#000", "color": "white", "padding": "20px"})
+
+        @app.callback(
+            [Output("vitals", "figure"), Output("radiation", "figure"), Output("alerts", "children")],
+            Input("interval", "n_intervals")
+        )
+        def update(n):
+            if n == 0: raise PreventUpdate
+
+            fig1 = go.Figure()
+            fig2 = go.Figure()
+            for aid, buf in self.buffer.items():
+                if len(buf) < 5: continue
+                times = list(range(-len(buf)+1, 0))
+                name = self.sensors[aid].name
+                hr = [v["heart_rate"] for v in buf]
+                o2 = [v["blood_oxygen"] for v in buf]
+                rad = [v["radiation"] for v in buf]
+                fig1.add_trace(go.Scatter(x=times, y=hr, name=f"{name} HR", line=dict(width=3)))
+                fig1.add_trace(go.Scatter(x=times, y=o2, name=f"{name} SpO2", yaxis="y2"))
+                fig2.add_trace(go.Scatter(x=times, y=rad, name=name))
+
+            fig1.update_layout(template="plotly_dark", title="Vital Signs", yaxis_title="HR (bpm)", yaxis2=dict(title="SpO2 %", overlaying="y", side="right"))
+            fig2.update_layout(template="plotly_dark", title="Radiation Exposure (µSv/h)")
+
+            alert_list = html.Ul([html.Li(a, style={"margin": "8px"}) for a in self.alerts[-8:]])
+            return fig1, fig2, alert_list
+
+        return app
+
+    def run(self):
+        threading.Thread(target=self.voice_loop, daemon=True).start()
+        while True:
+            self.monitor()
+            time.sleep(2.5)
+
+# === LAUNCH ===
+if __name__ == "__main__":
+    print("""
+    ███████╗██████╗  █████╗  ██████╗███████╗███╗   ███╗███████╗██████╗  █████╗ ██╗
+    ██╔════╝██╔══██╗██╔══██╗██╔════╝██╔════╝████╗ ████║██╔════╝██╔══██╗██╔══██╗██║
+    ███████╗██████╔╝███████║██║     █████╗  ██╔████╔██║█████╗  ██║  ██║███████║██║
+    ╚════██║██╔═══╝ ██╔══██║██║     ██╔══╝  ██║╚██╔██║██╔══╝  ██║  ██║██╔══██║██║
+    ███████║██║     ██║  ██║╚██████╗███████╗██║ ╚═╝ ██║███████╗██████╔╝██║  ██║██╗
+    ╚══════╝╚═╝     ╚═╝  ╚═╝ ╚═════╝╚══════╝╚═╝     ╚═╝╚══════╝╚═════╝ ╚═╝  ╚═╝╚═╝ v3.0
+    """)
+    ai = SpaceMedAI()
+    print("Dashboard → http://127.0.0.1:8050")
+    print("Voice interface active. Say 'status', 'EVA start', 'chest pain', etc.")
+    ai.run()
